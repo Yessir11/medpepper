@@ -1,0 +1,19 @@
+# audio et données de santé — jamais versionnés
+*.wav
+*.ogg
+*.opus
+*.mp3
+# bases locales
+*.db
+*.sqlite
+*.sqlite3
+# python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+# éditeurs / OS
+.DS_Store
+.vscode/
+.idea/
