@@ -52,22 +52,53 @@ Alimente le journal d'accès (UC04) et le tableau de bord (UC32).
 
 ---
 
-## 3. Ce que Pepper doit dire — `POST /api/say` *(ou poll)*
+## 3. Ce que Pepper doit dire : `POST /api/dialogue` et `POST /api/pepper`
 
-Cible. Aujourd'hui c'est le robot qui interroge Ollama ; demain c'est le serveur
-qui interroge Hermes et pousse la phrase.
+**Implémenté.** Le robot n'interroge plus Ollama lui-même : le serveur interroge
+Hermes et renvoie la phrase.
+
+### 3.1 Texte en entrée : `POST /api/dialogue`
+
+Pour un client qui a déjà le transcript (l'autre PC, un test, la tablette).
+
+```json
+{ "texte": "j'ai mal au dos depuis trois jours", "session_id": "12" }
+```
+
+`text`, `transcript` et `q` sont acceptés comme synonymes de `texte`, et la
+même requête existe en `GET /api/dialogue?q=...` pour essayer au navigateur.
+
+### 3.2 Audio en entrée : `POST /api/pepper`
+
+**C'est la route du robot.** Multipart, champ `file` (le `.ogg` de la boîte
+*Record*) et champ `session_id`. Whisper transcrit, Hermes répond, une seule
+requête HTTP. Mesuré ~1 250 ms de bout en bout sur CPU.
+
+### 3.3 Réponse, commune aux deux
 
 ```json
 { "say": "Je vais te montrer trois mots, tu me les répéteras après.",
-  "lang": "fr", "gesture": "explain", "attendre_fin": true }
+  "lang": "fr", "gesture": "explain", "attendre_fin": true,
+  "transcript": "...", "mode": "rapide",
+  "results": [ { "transcript": "..." } ],
+  "duree_ms": { "whisper": 550, "hermes": 680, "total": 1250 } }
 ```
 
-Deux transports possibles, **à trancher avec Maxence** :
-- *poll* : le robot appelle `GET /api/robot/commandes?session_id=…` quand il est
-  prêt à parler. Plus simple à débugger dans Choregraphe, un peu plus lent.
-- *push* : le serveur appelle le robot (QiMessaging). Plus rapide, plus fragile.
+`results[0].transcript` est repris à l'identique de `POST /whisper` : une seule
+boîte Choregraphe suffit donc côté robot, là où le POC en demandait deux.
+
+`session_id` porte la mémoire du dialogue, gardée **côté serveur** : le robot
+renvoie simplement le même identifiant à chaque tour, et
+`DELETE /api/session/{id}` repart de zéro pour un nouveau patient.
+
+Le transport retenu est donc le *poll* implicite : le robot demande quand il est
+prêt à parler, puisque l'appel audio et la réponse ne font qu'un. Le *push*
+(QiMessaging) reste à trancher avec Maxence pour les phrases que le serveur doit
+déclencher sans que le patient ait parlé.
 
 Le TTS reste sur le robot (`ALAnimatedSpeech`) : il parle même si le réseau tombe.
+Si Whisper ou Hermes échouent, la réponse reste un `200` avec un `say` de repli
+et un champ `erreur` : le robot ne se fige jamais.
 
 ---
 

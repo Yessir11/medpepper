@@ -11,8 +11,9 @@ robot ce qu'il doit dire. Le robot ne décide de rien.
 ```
 serveur/
 ├── app/
-│   ├── main.py          # FastAPI : POST /whisper, GET /health (+ routes à venir)
-│   └── transcribe.py    # faster-whisper, chargé une seule fois
+│   ├── main.py          # FastAPI : /whisper, /api/dialogue, /api/pepper, /health
+│   ├── transcribe.py    # faster-whisper, préchargé, décodage ffmpeg en mémoire
+│   └── hermes_client.py # pont vers Hermes : mode rapide (provider) ou agent
 ├── skills/              # outils exposés à Hermes (lecture base, questions, notes)
 ├── docs/
 │   ├── contrats-api.md  # ← le contrat commun aux 3 lots
@@ -33,15 +34,25 @@ Pourquoi le port **5001** : c'est celui qu'utilise déjà la boîte Choregraphe 
 POC (`http://<ip>:5001/whisper`). On garde le même port pour que le robot n'ait
 rien à changer le jour où l'API remplace le serveur Whisper du POC.
 
+`--host 0.0.0.0` est ce qui rend le service joignable depuis le robot et depuis
+l'autre PC ; avec le défaut il ne répond qu'en local.
+
 Vérification :
 
 ```bash
 curl localhost:5001/health
 curl -F "file=@essai.ogg" localhost:5001/whisper
 # → {"results":[{"transcript":"..."}],"lang":"fr"}
+curl -X POST localhost:5001/api/dialogue -H 'Content-Type: application/json' \
+     -d '{"texte":"bonjour","session_id":"demo"}'
+# → {"say":"...","lang":"fr","gesture":"explain","attendre_fin":true}
+curl -F "file=@essai.ogg" -F "session_id=demo" localhost:5001/api/pepper
+# → transcript et say, en une seule requête : ~1 250 ms
 ```
 
 Documentation interactive : `http://<ip>:5001/docs`.
+Notice détaillée (exposition réseau, réglages, latences, pannes) :
+`hermes/NOTICE-EXPOSITION-HTTP.md`.
 
 ## Ce qui change par rapport au POC
 
@@ -61,7 +72,8 @@ comparaison « base » / « améliorée » mesurable.
 
 ## À faire
 
-- [ ] brancher le vrai modèle Whisper (GPU T1000, `WHISPER_MODEL=large-v3`, `int8`)
+- [x] exposer Whisper et Hermes en HTTP (`/whisper`, `/api/dialogue`, `/api/pepper`)
+- [ ] brancher le vrai modèle Whisper (GPU T1000, `WHISPER_MODEL=large-v3`, `float16`)
 - [ ] `/api/evenement` (journal d'accès, tableau de bord UC32)
 - [ ] pages tablette Jinja2 + ES5 (`ALTabletService`)
 - [ ] skills Hermes : `lire_dossier`, `lire_mesures`, `choisir_exercice`,
