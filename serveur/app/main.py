@@ -7,7 +7,7 @@ phrase qu'il doit dire. Le robot ne décide de rien.
 Trois portes, toutes en texte et JSON :
 
     POST /whisper        le .ogg de Pepper  ->  transcript          (format du POC)
-    POST /api/dialogue   du texte           ->  la phrase à dire    (Hermes)
+    POST /api/hermes     du texte           ->  la phrase à dire    (gateway Hermes)
     POST /api/pepper     le .ogg de Pepper  ->  la phrase à dire    (Whisper + Hermes)
 
 Compatibilité : la boîte Choregraphe du POC appelle POST /whisper en multipart
@@ -22,11 +22,13 @@ import asyncio
 import os
 import time
 
-from fastapi import Body, FastAPI, File, Form, Query, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 from app import hermes_client
-from app.transcribe import WhisperIndisponible, etat_modele, transcrire
+from app.hermes_gateway import GatewayIndisponible
+from app.transcribe import WhisperIndisponible, etat_modele, prechauffer, transcrire
 
 app = FastAPI(
     title="MedPepper, API serveur",
@@ -45,15 +47,20 @@ SIGNATURES = (b"OggS", b"RIFF", b"ID3", b"fLaC", b"\xff\xfb", b"\xff\xf3", b"\xf
 # Un tour de parole fait quelques centaines de kilo-octets : au-delà, on refuse.
 TAILLE_MAX = int(os.environ.get("AUDIO_TAILLE_MAX", str(25 * 1024 * 1024)))
 
+# Chemin pris par /api/pepper : "rapide" (direct) ou "gateway" (agent Hermes).
+MODE_PEPPER = os.environ.get("HERMES_MODE_PEPPER", "rapide").strip().lower()
+
 
 @app.on_event("startup")
 async def demarrage() -> None:
     """Précharge le modèle et ouvre la connexion au provider : le premier tour de
     parole du robot ne doit pas payer le démarrage."""
-    whisper = await asyncio.to_thread(__import__("app.transcribe", fromlist=["prechauffer"]).prechauffer)
+    whisper = await asyncio.to_thread(prechauffer)
     cerveau = await hermes_client.prechauffer()
+    gateway = await hermes_client.prechauffer_gateway()
     print(f"[medpepper] whisper : {whisper}")
-    print(f"[medpepper] hermes  : {cerveau}")
+    print(f"[medpepper] direct  : {cerveau}")
+    print(f"[medpepper] gateway : {gateway}", flush=True)
 
 
 @app.on_event("shutdown")
@@ -147,44 +154,24 @@ async def whisper(file: UploadFile = File(...)) -> JSONResponse:
 # ---------------------------------------------------------------------------
 
 
-@app.post("/api/dialogue")
-async def dialogue(charge: dict = Body(default={})) -> JSONResponse:
-    """Texte en entrée, phrase à dire en sortie.
+class Demande(BaseModel):
+    texte: str
+    session_id: str = "defaut"
 
-    Entrée  : {"texte": "j'ai mal au dos", "session_id": "12", "mode": "rapide"}
-              (``text``, ``transcript`` et ``q`` sont acceptés comme synonymes
-              de ``texte`` : un client existant n'a rien à renommer.)
-    Sortie  : {"say": "...", "lang": "fr", "gesture": "explain",
-               "attendre_fin": true, "mode": "rapide", "duree_ms": 912}
+
+@app.post("/api/hermes")
+async def hermes(demande: Demande) -> JSONResponse:
+    """Texte en entrée, phrase à dire en sortie, via le gateway Hermes.
+
+    Entrée : {"texte": "j'ai mal au dos", "session_id": "12"}
+    Sortie : {"say": "...", "lang": "fr", "gesture": "explain",
+              "attendre_fin": true, "mode": "gateway", "duree_ms": 700}
+
+    Si le gateway ne répond pas, le chemin direct prend le relais : ``mode``
+    vaut alors ``rapide`` et ``erreur`` dit pourquoi.
     """
-    texte = str(
-        charge.get("texte") or charge.get("text") or charge.get("transcript") or charge.get("q") or ""
-    )
-    session_id = str(charge.get("session_id") or charge.get("session") or "defaut")
-    mode = charge.get("mode")
-    reponse = await hermes_client.repondre(texte, session_id=session_id, mode=mode)
-    return JSONResponse(status_code=200, content=_enveloppe(reponse, texte))
-
-
-@app.get("/api/dialogue")
-async def dialogue_get(
-    q: str = Query(..., description="ce que la personne a dit"),
-    session_id: str = Query("defaut"),
-    mode: str | None = Query(None),
-) -> JSONResponse:
-    """Même chose en GET : pratique pour essayer depuis un navigateur ou un curl
-    depuis l'autre PC, sans fabriquer de corps JSON."""
-    reponse = await hermes_client.repondre(q, session_id=session_id, mode=mode)
-    return JSONResponse(status_code=200, content=_enveloppe(reponse, q))
-
-
-@app.post("/api/dialogue/texte", response_class=PlainTextResponse)
-async def dialogue_texte(requete: Request, session_id: str = Query("defaut")) -> PlainTextResponse:
-    """Le client le plus bête possible : du texte brut en entrée, du texte brut
-    en sortie, rien à analyser."""
-    texte = (await requete.body()).decode("utf-8", errors="replace")
-    reponse = await hermes_client.repondre(texte, session_id=session_id)
-    return PlainTextResponse(content=reponse["say"], status_code=200)
+    reponse = await hermes_client.repondre(demande.texte, demande.session_id, mode="gateway")
+    return JSONResponse(status_code=200, content=_enveloppe(reponse, demande.texte))
 
 
 # ---------------------------------------------------------------------------
@@ -196,7 +183,7 @@ async def dialogue_texte(requete: Request, session_id: str = Query("defaut")) ->
 async def pepper(
     file: UploadFile = File(...),
     session_id: str = Form("defaut"),
-    mode: str | None = Form(None),
+    mode: str = Form(MODE_PEPPER),
 ) -> JSONResponse:
     """Pepper envoie son enregistrement, le serveur renvoie ce qu'il doit dire.
 
@@ -204,6 +191,8 @@ async def pepper(
     La réponse contient à la fois ``results[0].transcript`` (le format que la
     boîte du POC sait déjà lire) et ``say`` (la phrase à prononcer).
     """
+    if mode not in hermes_client.MODES:
+        raise HTTPException(422, f"mode inconnu, attendu : {', '.join(hermes_client.MODES)}")
     debut = time.monotonic()
     texte, langue, erreur, duree_whisper = await _transcrire(file)
     if erreur and erreur.startswith("format non pris en charge"):
@@ -241,9 +230,12 @@ async def pepper(
 
 
 @app.delete("/api/session/{session_id}")
-def oublier_session(session_id: str) -> dict:
+async def oublier_session(session_id: str) -> dict:
     """Vide la mémoire de conversation : nouveau patient, nouveau bilan."""
-    return {"oubliee": hermes_client.oublier(session_id), "session_id": session_id}
+    try:
+        return {"oubliee": await hermes_client.oublier(session_id), "session_id": session_id}
+    except GatewayIndisponible as exc:
+        raise HTTPException(503, f"conversation non supprimée côté Hermes : {exc}") from exc
 
 
 def _enveloppe(reponse: dict, texte: str, langue: str = "fr") -> dict:

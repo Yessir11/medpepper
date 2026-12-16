@@ -11,9 +11,10 @@ robot ce qu'il doit dire. Le robot ne décide de rien.
 ```
 serveur/
 ├── app/
-│   ├── main.py          # FastAPI : /whisper, /api/dialogue, /api/pepper, /health
+│   ├── main.py          # FastAPI : /whisper, /api/hermes, /api/pepper, /health
 │   ├── transcribe.py    # faster-whisper, préchargé, décodage ffmpeg en mémoire
-│   └── hermes_client.py # pont vers Hermes : mode rapide (provider) ou agent
+│   ├── hermes_client.py # dialogue : gateway, ou appel direct en secours
+│   └── hermes_gateway.py # pont WebSocket vers le gateway Hermes (profil pepper)
 ├── skills/              # outils exposés à Hermes (lecture base, questions, notes)
 ├── docs/
 │   ├── contrats-api.md  # ← le contrat commun aux 3 lots
@@ -43,7 +44,7 @@ Vérification :
 curl localhost:5001/health
 curl -F "file=@essai.ogg" localhost:5001/whisper
 # → {"results":[{"transcript":"..."}],"lang":"fr"}
-curl -X POST localhost:5001/api/dialogue -H 'Content-Type: application/json' \
+curl -X POST localhost:5001/api/hermes -H 'Content-Type: application/json' \
      -d '{"texte":"bonjour","session_id":"demo"}'
 # → {"say":"...","lang":"fr","gesture":"explain","attendre_fin":true}
 curl -F "file=@essai.ogg" -F "session_id=demo" localhost:5001/api/pepper
@@ -72,7 +73,7 @@ comparaison « base » / « améliorée » mesurable.
 
 ## À faire
 
-- [x] exposer Whisper et Hermes en HTTP (`/whisper`, `/api/dialogue`, `/api/pepper`)
+- [x] exposer Whisper et Hermes en HTTP (`/whisper`, `/api/hermes`, `/api/pepper`)
 - [ ] brancher le vrai modèle Whisper (GPU T1000, `WHISPER_MODEL=large-v3`, `float16`)
 - [ ] `/api/evenement` (journal d'accès, tableau de bord UC32)
 - [ ] pages tablette Jinja2 + ES5 (`ALTabletService`)

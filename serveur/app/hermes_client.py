@@ -1,24 +1,21 @@
-"""Pont vers Hermes : le cerveau du dialogue, appelé par l'API, jamais par le robot.
+"""Le cerveau du dialogue, appelé par l'API, jamais par le robot.
 
 Deux chemins, le même contrat de sortie :
 
-* ``rapide`` (défaut) : appel direct au provider configuré dans Hermes
-  (``~/.hermes/config.yaml`` + ``~/.hermes/.env``), en OpenAI-compatible.
-  Connexion gardée ouverte, pas de process à démarrer : ~1 s de bout en bout.
-* ``agent`` : ``hermes -z`` en sous-process, l'agent complet avec ses outils et
-  ses skills. Mesuré ~4,3 s sur le poste (0,8 s de démarrage + chargement des
-  outils), donc réservé aux tours qui ont besoin de lire la base.
+* ``gateway`` : l'agent Hermes, via son gateway (``app/hermes_gateway.py``), sur
+  un profil dédié sans aucun outil ;
+* ``rapide`` : appel direct au fournisseur configuré dans Hermes
+  (``~/.hermes/config.yaml`` + ``~/.hermes/.env``). Sert aussi de secours si le
+  gateway ne répond pas.
 
-Choisir avec ``HERMES_MODE=rapide|agent``. Le mode ``rapide`` n'invente rien :
-il lit la configuration d'Hermes, donc le même provider et le même modèle.
+Il n'y a volontairement pas de mode ``hermes -z`` : il donne à l'agent le terminal
+et les fichiers du poste sans demander d'approbation, ce qu'une API ouverte sur le
+réseau ne doit jamais permettre.
 """
 
 from __future__ import annotations
 
-import asyncio
 import os
-import shutil
-import subprocess
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -26,16 +23,17 @@ from typing import Deque, Dict
 
 import httpx
 
+from app.hermes_gateway import PROFIL, GatewayIndisponible, pont
+
 # ---------------------------------------------------------------------------
 # Configuration : on lit celle d'Hermes plutôt que d'en inventer une seconde.
 # ---------------------------------------------------------------------------
 
 HERMES_HOME = os.environ.get("HERMES_HOME", os.path.expanduser("~/.hermes"))
-MODE = os.environ.get("HERMES_MODE", "rapide").strip().lower()
+MODES = ("gateway", "rapide")
 
 # Délai au-delà duquel on renonce et on fait parler le robot quand même.
 TIMEOUT_RAPIDE = float(os.environ.get("HERMES_TIMEOUT", "12"))
-TIMEOUT_AGENT = float(os.environ.get("HERMES_TIMEOUT_AGENT", "60"))
 
 # Une réponse de robot est courte : moins de jetons, moins d'attente.
 MAX_TOKENS = int(os.environ.get("HERMES_MAX_TOKENS", "200"))
@@ -89,7 +87,10 @@ CONSIGNE = os.environ.get(
     "incomplet ou mal orthographié, interprète au mieux. Si tu n'as pas "
     "compris, demande simplement de répéter. "
     "Tu n'es pas médecin : tu ne poses aucun diagnostic et tu ne donnes aucun "
-    "conseil de traitement ; sur ces sujets, tu renvoies au médecin.",
+    "conseil de traitement ; sur ces sujets, tu renvoies au médecin. "
+    "Tu n'as accès ni aux rendez-vous, ni aux dossiers, ni au plan du cabinet : "
+    "n'invente jamais une information et ne prétends pas vérifier quelque chose ; "
+    "dis que tu ne sais pas et oriente vers l'accueil.",
 )
 
 # Ce que dit le robot quand le cerveau ne répond pas : il ne se fige jamais.
@@ -197,9 +198,11 @@ def _session(identifiant: str) -> Session:
     return session
 
 
-def oublier(identifiant: str) -> bool:
-    """Vide une session (nouveau patient, nouveau bilan)."""
-    return _sessions.pop(identifiant, None) is not None
+async def oublier(identifiant: str) -> bool:
+    """Vide une session (nouveau patient), ici et dans la base locale de Hermes."""
+    connue = _sessions.pop(identifiant, None) is not None
+    await pont.oublier(identifiant)
+    return connue
 
 
 def sessions_actives() -> int:
@@ -227,9 +230,19 @@ def _http() -> httpx.AsyncClient:
 
 async def fermer() -> None:
     global _client
+    await pont.fermer()
     if _client is not None and not _client.is_closed:
         await _client.aclose()
     _client = None
+
+
+async def prechauffer_gateway() -> dict:
+    """Prend le ticket et ouvre le WebSocket avant le premier tour de parole."""
+    try:
+        await pont.connecter()
+        return {"connecte": True, "profil": PROFIL}
+    except GatewayIndisponible as exc:
+        return {"connecte": False, "profil": PROFIL, "raison": str(exc)}
 
 
 async def prechauffer() -> dict:
@@ -292,45 +305,6 @@ async def _repondre_rapide(texte: str, session: Session) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Chemin agent : hermes -z, l'agent complet avec ses outils.
-# ---------------------------------------------------------------------------
-
-
-def _hermes_bin() -> str | None:
-    return shutil.which("hermes") or shutil.which(
-        "hermes", path=os.path.expanduser("~/.local/bin")
-    )
-
-
-def _appel_agent_bloquant(invite: str) -> str:
-    binaire = _hermes_bin()
-    if not binaire:
-        raise HermesIndisponible("commande hermes introuvable (PATH ? ~/.local/bin)")
-    acheve = subprocess.run(
-        [binaire, "-z", invite, "--reasoning", "none"],
-        capture_output=True,
-        text=True,
-        timeout=TIMEOUT_AGENT,
-        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    )
-    if acheve.returncode != 0:
-        detail = (acheve.stderr or "").strip().splitlines()
-        raise HermesIndisponible(f"hermes -z a échoué : {detail[-1] if detail else acheve.returncode}")
-    return (acheve.stdout or "").strip()
-
-
-async def _repondre_agent(texte: str, session: Session) -> str:
-    historique = "\n".join(
-        f"{'Patient' if m['role'] == 'user' else 'Toi'} : {m['content']}" for m in session.messages
-    )
-    invite = CONSIGNE + "\n\n"
-    if historique:
-        invite += f"Début de l'échange :\n{historique}\n\n"
-    invite += f"La personne vient de dire : « {texte} »\n\nRéponds-lui, et rien d'autre."
-    return await asyncio.to_thread(_appel_agent_bloquant, invite)
-
-
-# ---------------------------------------------------------------------------
 # Entrée publique
 # ---------------------------------------------------------------------------
 
@@ -353,13 +327,13 @@ def _nettoyer(texte: str) -> str:
     return " ".join(l for l in lignes if l).strip()
 
 
-async def repondre(texte: str, session_id: str = "defaut", mode: str | None = None) -> dict:
+async def repondre(texte: str, session_id: str = "defaut", mode: str = "rapide") -> dict:
     """Donne à Pepper la phrase à dire. Ne lève jamais : le robot doit parler.
 
-    Retour : ``{"say", "mode", "duree_ms", "erreur"?}``
+    Retour : ``{"say", "mode", "duree_ms", "erreur"?}``. ``mode`` est le chemin
+    réellement emprunté : ``rapide`` avec une ``erreur`` signale un secours.
     """
     debut = time.monotonic()
-    mode = (mode or MODE).strip().lower()
     texte = (texte or "").strip()
     if not texte:
         return {
@@ -370,37 +344,44 @@ async def repondre(texte: str, session_id: str = "defaut", mode: str | None = No
         }
 
     session = _session(session_id)
-    erreur = None
-    try:
-        brut = await (_repondre_agent if mode == "agent" else _repondre_rapide)(texte, session)
-        phrase = _nettoyer(brut) or REPLI
+    erreurs = []
+    brut = ""
+    if mode == "gateway":
+        try:
+            brut = await pont.demander(texte, session_id)
+        except GatewayIndisponible as exc:
+            erreurs.append(f"gateway : {exc}")
+            mode = "rapide"
+    if not brut:
+        try:
+            brut = await _repondre_rapide(texte, session)
+        except (HermesIndisponible, httpx.HTTPError) as exc:
+            erreurs.append(f"rapide : {exc or type(exc).__name__}")
+
+    phrase = _nettoyer(brut)
+    if phrase:
+        # Retenu quel que soit le chemin : le secours garde le fil de l'échange.
         session.messages.append({"role": "user", "content": texte})
         session.messages.append({"role": "assistant", "content": phrase})
-    except HermesIndisponible as exc:
-        phrase, erreur = REPLI, str(exc)
-    except (httpx.HTTPError, subprocess.TimeoutExpired) as exc:
-        phrase, erreur = REPLI, f"{type(exc).__name__}: {exc}"
 
     resultat = {
-        "say": phrase,
+        "say": phrase or REPLI,
         "mode": mode,
         "duree_ms": int((time.monotonic() - debut) * 1000),
     }
-    if erreur:
-        resultat["erreur"] = erreur
+    if erreurs:
+        resultat["erreur"] = " ; ".join(erreurs)
     return resultat
 
 
 def etat() -> dict:
-    """État lisible par /health, sans appeler le provider."""
+    """État lisible par /health, sans appeler le fournisseur."""
     r = reglages()
     return {
-        "mode": MODE,
+        "gateway": {"connecte": pont.connecte, "profil": PROFIL},
         "raisonnement": RAISONNEMENT or "auto",
         "provider": r.provider,
         "modele": r.modele,
-        "base_url": r.base_url or None,
         "cle": bool(r.cle),
-        "binaire": _hermes_bin(),
         "sessions": sessions_actives(),
     }

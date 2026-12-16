@@ -52,12 +52,12 @@ Alimente le journal d'accès (UC04) et le tableau de bord (UC32).
 
 ---
 
-## 3. Ce que Pepper doit dire : `POST /api/dialogue` et `POST /api/pepper`
+## 3. Ce que Pepper doit dire : `POST /api/hermes` et `POST /api/pepper`
 
 **Implémenté.** Le robot n'interroge plus Ollama lui-même : le serveur interroge
 Hermes et renvoie la phrase.
 
-### 3.1 Texte en entrée : `POST /api/dialogue`
+### 3.1 Texte en entrée : `POST /api/hermes`
 
 Pour un client qui a déjà le transcript (l'autre PC, un test, la tablette).
 
@@ -65,8 +65,8 @@ Pour un client qui a déjà le transcript (l'autre PC, un test, la tablette).
 { "texte": "j'ai mal au dos depuis trois jours", "session_id": "12" }
 ```
 
-`text`, `transcript` et `q` sont acceptés comme synonymes de `texte`, et la
-même requête existe en `GET /api/dialogue?q=...` pour essayer au navigateur.
+Réponse par le gateway Hermes (`"mode": "gateway"`), ou par l'appel direct au
+fournisseur si le gateway ne répond pas (`"mode": "rapide"` et `erreur`).
 
 ### 3.2 Audio en entrée : `POST /api/pepper`
 
@@ -83,6 +83,9 @@ requête HTTP. Mesuré ~1 250 ms de bout en bout sur CPU.
   "results": [ { "transcript": "..." } ],
   "duree_ms": { "whisper": 550, "hermes": 680, "total": 1250 } }
 ```
+
+`results` n'existe que sur `/api/pepper`. Sur `/api/hermes`, `duree_ms` est un
+simple nombre.
 
 `results[0].transcript` est repris à l'identique de `POST /whisper` : une seule
 boîte Choregraphe suffit donc côté robot, là où le POC en demandait deux.

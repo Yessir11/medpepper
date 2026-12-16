@@ -5,10 +5,10 @@ machine, pour que le robot Pepper (ou un PC qui lui sert de relais) envoie son
 enregistrement et reçoive la phrase à prononcer. Tout circule en texte et en
 JSON, rien d'autre.
 
-Le service est le même que le lot serveur (`serveur/app/`). Hermes n'est pas
-exposé directement : il n'offre pas d'API HTTP de conversation, seulement une
-TUI, un gateway de messagerie et `hermes -z` en ligne de commande. C'est donc
-l'API FastAPI qui l'enveloppe, et c'est elle que les autres machines appellent.
+Le service est le même que le lot serveur (`serveur/app/`). Le gateway Hermes
+n'est pas exposé tel quel : il n'écoute qu'en local, en JSON-RPC sur WebSocket,
+avec un ticket à usage unique. L'API FastAPI fait le pont
+(`serveur/app/hermes_gateway.py`), et c'est elle que les autres machines appellent.
 Cela correspond à la règle du projet : un seul interlocuteur pour le robot.
 
 ## Les trois portes
@@ -16,12 +16,12 @@ Cela correspond à la règle du projet : un seul interlocuteur pour le robot.
 | Route | Entrée | Sortie |
 |---|---|---|
 | `POST /whisper` | fichier audio, multipart `file` | `{"results":[{"transcript":"..."}],"lang":"fr"}` |
-| `POST /api/dialogue` | `{"texte":"...","session_id":"12"}` | `{"say":"...","lang":"fr","gesture":"explain",...}` |
+| `POST /api/hermes` | `{"texte":"...","session_id":"12"}` | `{"say":"...","lang":"fr","gesture":"explain",...}` |
 | `POST /api/pepper` | fichier audio, multipart `file` | transcript **et** `say`, en une seule requête |
 
 Trois portes et pas une seule, parce que les besoins diffèrent : le POC n'appelle
 que `/whisper`, le PC qui sert de fournisseur d'IA n'a besoin que de
-`/api/dialogue`, et le robot en production n'a intérêt à faire qu'un seul appel,
+`/api/hermes`, et le robot en production n'a intérêt à faire qu'un seul appel,
 donc `/api/pepper`.
 
 Routes de service :
@@ -29,10 +29,28 @@ Routes de service :
 | Route | Rôle |
 |---|---|
 | `GET /health` | état de Whisper et de Hermes, à sonder avant une démonstration |
-| `GET /api/dialogue?q=...` | même chose que le POST, pour essayer depuis un navigateur |
-| `POST /api/dialogue/texte` | texte brut en entrée, texte brut en sortie, pour un client minimal |
-| `DELETE /api/session/{id}` | vide la mémoire de conversation (nouveau patient) |
+| `DELETE /api/session/{id}` | supprime la conversation, ici et dans la base de Hermes (nouveau patient) |
 | `GET /docs` | documentation interactive générée |
+
+## Préparer le profil Hermes (une fois par machine)
+
+**À ne pas sauter.** Le profil par défaut de Hermes a accès au terminal et aux
+fichiers du poste. L'API n'ayant pas d'authentification, elle passe par un profil
+dédié, `pepper`, sans aucun outil :
+
+```bash
+hermes profile create pepper --no-alias --no-skills
+hermes -p pepper config set platform_toolsets.cli '[]'
+hermes -p pepper tools list        # tout doit être « disabled »
+cd serveur && .venv/bin/python -c "
+import pathlib
+from app.hermes_client import CONSIGNE
+pathlib.Path.home().joinpath('.hermes/profiles/pepper/SOUL.md').write_text(CONSIGNE)"
+```
+
+La dernière commande donne au profil la consigne de Pepper (après l'installation
+du venv ci-dessous). À relancer si `CONSIGNE` change. En plus du profil, le pont
+demande `toolsets=[]` à chaque session.
 
 ## Démarrer
 
@@ -48,11 +66,12 @@ avec le défaut (`127.0.0.1`) il ne répond qu'en local. Le port 5001 est celui 
 contrat robot, déjà codé en dur dans la boîte Choregraphe du POC.
 
 Au démarrage, le service charge le modèle Whisper et ouvre la connexion au
-provider de Hermes. Les deux lignes s'affichent dans le terminal :
+provider et au gateway de Hermes. Trois lignes s'affichent dans le terminal :
 
 ```
 [medpepper] whisper : {'prechauffe': True, 'modele': 'base', 'charge_ms': 851}
-[medpepper] hermes  : {'prechauffe': True}
+[medpepper] direct  : {'prechauffe': True}
+[medpepper] gateway : {'connecte': True, 'profil': 'pepper'}
 ```
 
 C'est volontaire : sans ce préchauffage, le premier tour de parole du robot
@@ -65,7 +84,7 @@ Remplacer `192.168.13.x` par l'adresse du poste serveur (`ip a` pour la lire).
 ```bash
 curl http://192.168.13.x:5001/health
 
-curl -X POST http://192.168.13.x:5001/api/dialogue \
+curl -X POST http://192.168.13.x:5001/api/hermes \
      -H 'Content-Type: application/json' \
      -d '{"texte":"bonjour, qu'"'"'est-ce que tu sais faire ?","session_id":"demo"}'
 
@@ -93,7 +112,11 @@ passent, ainsi que `.mp3`, `.opus`, `.flac`, `.m4a`, `.webm`. Pepper poste en
 reconnaît aussi le format à ses premiers octets, donc un nom sans extension ne
 bloque pas.
 
-L'audio n'est jamais écrit sur le disque. Il est décodé en mémoire par ffmpeg,
+**Le texte, lui, sort du poste** : le transcript est envoyé à DeepSeek, et le
+gateway garde les conversations dans `~/.hermes/profiles/pepper/` jusqu'au
+`DELETE /api/session/{id}`. Pas de vraies données de patient en l'état.
+
+L'audio n'est jamais écrit sur le disque par notre code. Il est décodé en mémoire par ffmpeg,
 transcrit, puis le tampon est relâché. Seul le texte subsiste, conformément à la
 règle du projet.
 
@@ -106,9 +129,10 @@ moyenne sur trois tours consécutifs) :
 |---|---|
 | Whisper `base` sur CPU | ~550 ms |
 | Hermes, mode `rapide` | ~680 ms |
-| `/api/pepper` de bout en bout | **~1 250 ms** |
+| `/api/pepper` de bout en bout | **~1 250 à 1 550 ms** |
+| `POST /api/hermes` (gateway) | ~700 à 1 000 ms, jusqu'à 2 200 ms en simultané |
 
-La première version de ce service mettait 3 600 ms. Les trois réglages qui ont
+La première version additionnait environ 3 600 ms (2 200 + 1 400). Les trois réglages qui ont
 fait la différence, par ordre de gain :
 
 1. **Couper le raisonnement du modèle** (`reasoning_effort: none`).
@@ -120,7 +144,7 @@ fait la différence, par ordre de gain :
 2. **Passer Whisper de `small` à `base`** : 2 224 ms contre 665 ms sur le même
    extrait, pour une transcription très proche. `tiny` descend à 396 ms mais
    déforme les noms propres. `WHISPER_MODEL=small` revient à la précision.
-3. **Précharger au démarrage** le modèle et la connexion au fournisseur, pour
+3. **Précharger au démarrage** le modèle et les connexions, pour
    que le premier tour de parole ne paie pas le chargement.
 
 Deux autres réglages sont déjà posés : la langue est fixée à `fr`
@@ -132,26 +156,22 @@ Sur la machine à GPU (T1000), `WHISPER_MODEL=large-v3 WHISPER_DEVICE=cuda
 WHISPER_COMPUTE=float16` donne à la fois plus de vitesse et plus de précision :
 c'est la bonne configuration pour la démonstration finale.
 
-## Les deux modes de Hermes
+## Les deux chemins vers Hermes
 
-Réglage : `HERMES_MODE=rapide` (défaut) ou `HERMES_MODE=agent`. Le mode se
-choisit aussi par requête, champ `mode`.
+**`gateway`** passe par l'agent Hermes, profil `pepper`. C'est le chemin de
+`/api/hermes`. Le ticket n'est pris qu'à la connexion, gardée ouverte ensuite.
 
-**`rapide`** appelle directement le fournisseur configuré dans Hermes. Le module
-lit `~/.hermes/config.yaml` (`model.provider`, `model.base_url`, `model.default`)
-et la clé dans `~/.hermes/.env` : même fournisseur, même modèle, aucune
-configuration en double. La connexion reste ouverte entre deux requêtes, donc la
-poignée de main TLS n'est payée qu'une fois. Compter **~680 ms**.
+**`rapide`** appelle directement le fournisseur configuré dans Hermes
+(`~/.hermes/config.yaml` et `~/.hermes/.env`). C'est le chemin par défaut de
+`/api/pepper`, et le secours de `/api/hermes` : la réponse porte alors
+`"mode": "rapide"` et `erreur` en donne la raison.
 
-**`agent`** lance `hermes -z`, l'agent complet, avec ses outils et ses skills.
-C'est ce mode qu'il faudra pour les skills de `serveur/skills/` (`lire_dossier`,
-`choisir_exercice`, etc.), puisqu'ils supposent un agent qui appelle des outils.
-Mesuré **~4,3 s** sur le poste : 0,8 s de démarrage du process, puis le
-chargement des outils et des skills. Trop lent pour une réplique de
-conversation, acceptable pour un tour qui doit lire la base.
+Les deux se valent en vitesse. `HERMES_MODE_PEPPER=gateway` fait passer le robot
+par l'agent, ou le champ `mode` pour une seule requête.
 
-La bascule est donc à faire tour par tour, pas une fois pour toutes : `rapide`
-pour bavarder, `agent` quand la réponse dépend du dossier du patient.
+Il n'y a pas de mode `hermes -z` : il contourne les approbations et donne à
+l'agent le terminal du poste. Une version antérieure l'acceptait (`mode=agent`) :
+ne pas la lancer sur un réseau partagé.
 
 ## Cohérence du dialogue
 
@@ -180,7 +200,7 @@ répéter. Quand Hermes ne répond pas, `say` contient une phrase de repli
 | `"cle": false` dans `/health` | `DEEPSEEK_API_KEY` absente de `~/.hermes/.env`, relancer `install-hermes.sh` |
 | `erreur: audio illisible par ffmpeg` | fichier tronqué, ou ffmpeg absent (`pacman -S ffmpeg`) |
 | `address already in use` sur 5001 | un autre service tient le port, voir ci-dessous |
-| réponse en 4 s au lieu de 1,2 s | `HERMES_MODE=agent` est actif |
+| `"connecte": false`, ou `"mode": "rapide"` sur `/api/hermes` | `hermes gateway status`, et le profil `pepper` existe-t-il ? |
 | `say` vide ou coupé en plein mot | `HERMES_RAISONNEMENT` n'est pas à `none` |
 
 ### Le port 5001 peut être déjà pris
@@ -210,13 +230,15 @@ Tous par variables d'environnement, aucun secret dans le dépôt.
 | `WHISPER_LANG` | `fr` | vide pour laisser détecter, plus lent |
 | `WHISPER_BEAM` | `1` | `5` pour plus de précision |
 | `WHISPER_THREADS` | `0` | `0` laisse ctranslate2 décider |
-| `HERMES_MODE` | `rapide` | `rapide` ou `agent` |
+| `HERMES_MODE_PEPPER` | `rapide` | chemin de `/api/pepper` : `rapide` ou `gateway` |
+| `HERMES_PROFIL` | `pepper` | profil Hermes du gateway, sans outils |
+| `HERMES_TIMEOUT_GATEWAY` | `15` | secondes avant de passer au secours |
 | `HERMES_MAX_TOURS` | `8` | tours gardés en mémoire par session |
 | `HERMES_TTL_SESSION` | `1800` | secondes avant oubli d'une session |
 | `HERMES_MAX_TOKENS` | `200` | longueur maximale de la réponse |
 | `HERMES_RAISONNEMENT` | `none` | `auto` pour laisser le modèle réfléchir, plus lent |
 | `HERMES_TIMEOUT` | `12` | secondes avant repli, mode rapide |
-| `HERMES_CONSIGNE` | voir le code | consigne donnée à Hermes |
+| `HERMES_CONSIGNE` | voir le code | consigne du chemin direct (gateway : `SOUL.md` du profil) |
 | `HERMES_REPLI` | « Désolé, je n'ai pas bien entendu… » | phrase dite en cas de panne |
 | `AUDIO_TAILLE_MAX` | 25 Mo | au-delà, le fichier est refusé |
 
@@ -227,6 +249,7 @@ par `install-hermes.sh`, en `chmod 600`, et n'est jamais versionnée.
 
 - [ ] trancher le port 5001 avec Maxence, et remplacer les deux boîtes du POC
       (Whisper puis Ollama) par un seul appel à `/api/pepper`
-- [ ] brancher les skills de `serveur/skills/` sur le mode `agent`
+- [ ] brancher les skills de `serveur/skills/` sur le profil `pepper`, après avoir
+      ajouté une authentification à l'API
 - [ ] journaliser les tours de dialogue (`POST /api/evenement`, UC04 et UC32)
 - [ ] mesurer la latence sur la machine à GPU, avec `large-v3`
