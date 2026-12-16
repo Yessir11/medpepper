@@ -5,7 +5,12 @@
         <BehaviorDescription name="behavior" src="behavior_1" xar="behavior.xar" />
     </BehaviorDescriptions>
     <Dialogs />
-    <Resources />
+    <Resources>
+        <File name="compose.cpu" src="whisper/compose.cpu.yaml" />
+        <File name="compose.cuda" src="whisper/compose.cuda.yaml" />
+        <File name="compose" src="whisper/compose.yaml" />
+        <File name="loading" src="html/loading.html" />
+    </Resources>
     <Topics />
     <IgnoredPaths />
     <Translations auto-fill="fr_FR">
